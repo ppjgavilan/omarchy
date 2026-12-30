@@ -1,0 +1,6 @@
+# Copy to /etc/keyboot.toml. Replace -1 with a verified passphrase slot.
+recovery_slot = -1
+
+[accounts]
+# Map SHA-256 fingerprints of enrolled FIDO2 credentials to existing KeyLogin names.
+# "replace-with-64-hex-digits-from-inventory" = "local_account"

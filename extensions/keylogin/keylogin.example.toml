@@ -1,0 +1,6 @@
+# Copy to /etc/keylogin.toml and fill in existing local login names.
+# Empty admin lists are intentionally rejected. Never store secrets here.
+admin = []
+user = []
+user_pin = true
+timeout_seconds = 45
