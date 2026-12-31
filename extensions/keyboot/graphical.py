@@ -12,7 +12,8 @@ def once(s, old, new):
 
 LOGIC = r"""
   readonly property bool kb: requestCommand.length === 1 && requestCommand[0] === "/usr/bin/keyboot-entry"
-  property string accountHint: ""
+  property string enrollmentHint: ""
+  readonly property string accountHint: enrollmentHint.split(":")[0]
   property string route: "wait"
   property string hint: "Insert your security key"
   property bool busy: false
@@ -38,6 +39,7 @@ LOGIC = r"""
   }
   function selectRoute(next) {
     password.take()
+    if (next !== "pin") enrollmentHint = ""
     route = next
     phase = next === "wait" ? "detect" : "password"
     hint = blocked ? stopReason : "Insert your security key"
@@ -90,8 +92,8 @@ LOGIC = r"""
     command: ["/usr/bin/keyboot-entry", "scan"]
     stdout: StdioCollector { id: detectedName }
     onExited: code => {
-      root.accountHint = detectedName.text.trim()
-      if ((code === 0 || code === 41 || code === 42) && !/^[a-z_][a-z0-9_-]{0,30}$/.test(root.accountHint)) {
+      root.enrollmentHint = detectedName.text.trim()
+      if ((code === 0 || code === 41 || code === 42) && !/^[a-z_][a-z0-9_-]{0,30}:(?:[0-9]|[12][0-9]|3[01])$/.test(root.enrollmentHint)) {
         root.detected(14)
         return
       }
@@ -150,7 +152,7 @@ def render(ui=UI):
     if (kb) {
       if (busy || phase !== "password" || submittedId === requestId || password.text.length === 0) return
       if (route !== "pin" && route !== "recovery") return
-      if (route === "pin" && (blocked || scanner.running || password.text.length < 4)) return
+      if (route === "pin" && (blocked || !enrollmentHint || scanner.running || password.text.length < 4)) return
       expiry.stop()
       busy = true
 
@@ -159,7 +161,7 @@ def render(ui=UI):
     shell = once(
         shell,
         ".concat(requestCommand)",
-        '.concat(requestCommand).concat(kb ? [route === "pin" ? "pin-" + accountHint : route] : [])',
+        '.concat(requestCommand).concat(kb ? [route === "pin" ? "pin-" + enrollmentHint : route] : [])',
     )
     shell = once(
         shell,

@@ -70,6 +70,16 @@ static const struct route *select_key(struct crypt_device *cd, const char *path,
     *status=match ? 0 : 14;
     return match;
 }
+/* Compare the displayed enrollment at submission, before reading a PIN. */
+static int route_tag(const struct route *r, char *tag, size_t capacity) {
+    int n = snprintf(tag,capacity,"%s:%d",r->account,r->token);
+    return n>0 && (size_t)n<capacity;
+}
+static int same_route(const struct route *r, const char *hint) {
+    char tag[64];
+    return hint && route_tag(r,tag,sizeof tag) && !strcmp(tag,hint);
+}
+
 int main(int argc,char **argv){
     struct rlimit zero={0,0};
     struct crypt_device *cd=NULL;
@@ -93,12 +103,16 @@ int main(int argc,char **argv){
         if(!status && retries<=1) status=47;
         if(!status && !strcmp(argv[1],"scan")) status=kb_budget(SPLASH_RUN,retries,0);
         if(!strcmp(argv[1],"scan")){
-            if(selected && (status==0 || status==41 || status==42)) puts(selected->account);
+            if(selected && (status==0 || status==41 || status==42)) {
+                char tag[64];
+                if(route_tag(selected,tag,sizeof tag)) puts(tag);
+                else status=14;
+            }
             goto end;
         }
         if(status || !selected) goto end;
         /* A key change between the display and submission must restart discovery. */
-        if(argc!=4 || strcmp(selected->account,argv[3])){ status=14; goto end; }
+        if(argc!=4 || !same_route(selected,argv[3])){ status=14; goto end; }
     }
     status=10;
     size_t n=fread(secret,1,sizeof secret,stdin);

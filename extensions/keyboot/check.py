@@ -1,6 +1,6 @@
 """Private mock tests. Does not connect to greetd or authenticate a real account."""
 
-import runpy, tempfile, os, socket, json, struct, threading, sys
+import subprocess, runpy, tempfile, os, socket, json, struct, threading, sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -186,12 +186,49 @@ def test(d):
     print("PASS synthetic claim, replay denial and failed claim consumed")
 
 
+def route_test():
+    require = k["require"]
+    bridge = (here / "bridge.c").read_text()
+    require(
+        bridge.index("!same_route(selected,argv[3])")
+        < bridge.index("fread(secret")
+        < bridge.index("crypt_activate_by_token_pin("),
+        "Order of PIN checks changed",
+    )
+    require('"${1#pin-}"' in (here / "entry.sh").read_text(), "Route not forwarded")
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        f = d / "route.c"
+        f.write_text(
+            """#include <stdio.h>
+#include <string.h>
+struct route { int token,slot; const char *account; unsigned char expected[32]; };
+"""
+            + bridge[bridge.index("static int route_tag(") : bridge.index("int main(")]
+            + """
+int main(void){
+    struct route a={0,1,"alice",{0}}, b={1,2,"alice",{0}}, c={2,3,"bob",{0}};
+    char scan[64];
+    if(!route_tag(&a,scan,sizeof scan)||!same_route(&a,scan)) return 1;
+    if(same_route(&b,scan)||same_route(&c,scan)) return 2;
+    if(!route_tag(&b,scan,sizeof scan)||!same_route(&b,scan)||same_route(&a,scan)) return 3;
+    if(!route_tag(&c,scan,sizeof scan)||!same_route(&c,scan)||same_route(&a,scan)) return 4;
+    if(same_route(&a,"alice")||same_route(&a,"alice:00")||same_route(&a,"bob:0")||same_route(&a,NULL)) return 5;
+    return 0;
+}
+"""
+        )
+        subprocess.run(["/usr/bin/cc", "-Wall", "-Werror", f, "-o", d / "route"], check=True)
+        subprocess.run([d / "route"], check=True)
+    print("PASS enrollment comparison including same-account key swaps")
+
+
 if __name__ == "__main__":
+    route_test()
     os.umask(0o077)
     load("rehearsal_test.py")["run"]()
     with tempfile.TemporaryDirectory() as name:
         test(Path(name))
-    import subprocess
 
     with tempfile.TemporaryDirectory() as work:
         exe = Path(work) / "retry-test"

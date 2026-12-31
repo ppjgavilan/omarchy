@@ -164,7 +164,7 @@ def prepare(work):
         "Embedded arguments disable splash",
     )
     require(args and not any(x in args for x in (b"\0", b"\n", b"\r")), "Check embedded arguments")
-    options(args, initial[5], initial[1])
+    options(args, initial[5], initial[1], initial[0])
     (work / "cmdline").write_bytes(args + b"\n")
     (work / "uki.conf").write_text("[UKI]\n")
     print("PASS stock UKI matches selected installed kernel package")
@@ -715,18 +715,71 @@ def state():
     return dev, uuid, routes, recovery, data, mapper
 
 
-def options(args, mapper, uuid):
+def device_selector(value, uuid, dev, source):
+    def insist(ok, message):
+        require(ok, source + ": " + message)
+
+    if value.startswith(("UUID=", "/dev/disk/by-uuid/")):
+        actual = value.removeprefix("UUID=").removeprefix("/dev/disk/by-uuid/")
+        insist(
+            value in ("UUID=" + uuid, "/dev/disk/by-uuid/" + uuid) and actual == uuid,
+            "LUKS UUID mismatch",
+        )
+        kind = "UUID"
+    elif value.startswith(("PARTUUID=", "/dev/disk/by-partuuid/")):
+        insist(dev is not None, "Missing verified backing partition")
+        raw = (
+            value.split("=", 1)[1]
+            if value.startswith("PARTUUID=")
+            else value[len("/dev/disk/by-partuuid/") :]
+        )
+        insist(
+            re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", raw),
+            "Expected a GPT partition UUID",
+        )
+        expected = read("blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", dev)
+        insist(raw.lower() == expected.lower(), "PARTUUID differs from live root partition")
+        path = Path("/dev/disk/by-partuuid") / raw.lower()
+        insist(
+            path.is_block_device() and os.path.samefile(path, dev),
+            "PARTUUID link does not resolve to the live root partition",
+        )
+        kind = "PARTUUID"
+    elif dev is not None and value == str(dev):
+        insist(dev.is_block_device(), "Invalid backing device")
+        kind = "direct device"
+    else:
+        raise ValueError(
+            source
+            + ": unsupported cryptdevice selector (expected UUID, PARTUUID or verified device)"
+        )
+    if dev is not None:
+        link = Path("/dev/disk/by-uuid") / uuid
+        insist(
+            link.is_block_device() and os.path.samefile(link, dev),
+            "LUKS link differs from live root partition",
+        )
+        if source in ("Limine", "UKI"):
+            print("PASS", source, kind, "matches the live encrypted root")
+
+
+def options(args, mapper, uuid, dev=None, source="kernel arguments"):
     fields = args.decode().split()
     roots = [v for v in fields if v.startswith("root=")]
-    crypt = [v[12:].split(":") for v in fields if v.startswith("cryptdevice=")]
+    crypt = [
+        v.removeprefix("cryptdevice=").split(":") for v in fields if v.startswith("cryptdevice=")
+    ]
     require(
-        roots == ["root=/dev/mapper/" + mapper]
-        and len(crypt) == 1
-        and len(crypt[0]) in (2, 3)
-        and crypt[0][1] == mapper
-        and crypt[0][0] in ("UUID=" + uuid, "/dev/disk/by-uuid/" + uuid),
-        "Expected one cryptdevice matching the live root UUID and mapper",
+        roots == ["root=/dev/mapper/" + mapper],
+        source
+        + ": expected exactly one matching root= mapper, found "
+        + str(len(roots))
+        + " root fields",
     )
+    require(len(crypt) == 1, source + ": expected one cryptdevice= field, found " + str(len(crypt)))
+    require(len(crypt[0]) in (2, 3), source + ": malformed cryptdevice fields")
+    require(crypt[0][1] == mapper, source + ": cryptdevice mapper mismatch")
+    device_selector(crypt[0][0], uuid, dev, source)
     flags = {
         "allow-discards": "CRYPT_ACTIVATE_ALLOW_DISCARDS",
         "no-read-workqueue": "CRYPT_ACTIVATE_NO_READ_WORKQUEUE",
@@ -744,7 +797,7 @@ def header(current, args):
         '#define DISK "/dev/disk/by-uuid/" VOLUME_UUID',
         f'#define MAPPER "{mapper}"',
         f"#define RECOVERY {recovery}",
-        "#define OPTIONS " + options(args, mapper, uuid),
+        "#define OPTIONS " + options(args, mapper, uuid, current[0]),
         "struct route { int token, slot; const char *account; unsigned char expected[32]; };",
         "static const struct route routes[] = {",
     ]
@@ -822,6 +875,9 @@ def payload():
     )
 
     protected = [
+        path / "LoginFlow.qml",
+        path / "LoginView.qml",
+        path / "shell.qml",
         Path("/etc/keyboot.toml"),
         Path("/etc/fido2/fido2"),
         drop,
@@ -939,7 +995,13 @@ def private_lab(files):
             stamp = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000 - age
             (d / "pending").write_text(f"fido-v1 {boot} {user} {stamp} {token}\n")
 
-        for token, _, user, _ in json.loads(files["binding"])["routes"]:
+        binding = json.loads(files["binding"])
+        for token, _, user, _ in binding["routes"]:
+            other = next((name for name in binding["accounts"] if name != user), None)
+            if other is not None:
+                issue(0, other, token)
+                attempt(False, other)
+                require(not (d / "accepted").exists(), "Wrong token owner accepted")
             issue(0, user, token)
             attempt(True, user)
             require((d / "accepted").exists(), "No private acceptance record")
@@ -1520,13 +1582,22 @@ def action(mode):
     embedded = sections(UKI)[b".cmdline"]
     menu_args = stock(baseline.decode())[2].encode()
     require(
-        options(menu_args, initial[5], initial[1]) == options(embedded, initial[5], initial[1]),
+        options(menu_args, initial[5], initial[1], initial[0], "Limine")
+        == options(embedded, initial[5], initial[1], initial[0], "UKI"),
         "Limine and UKI root encryption options differ",
     )
     if st:
         compatible(st["identity"], identity(files))
     else:
         session(files)
+        pid = read("systemctl", "show", "greetd.service", "-p", "MainPID", "--value")
+        require(
+            pid.isdecimal() and int(pid) > 1
+            and b"/etc/keylogin-portable/config.toml" in Path("/proc", pid, "cmdline").read_bytes().split(b"\0")
+            and Path("/proc", pid, "root/etc/pam.d/omarchy-login").read_bytes()
+            == Path("/etc/keylogin-portable/omarchy-login").read_bytes(),
+            "Live KeyLogin configuration differs",
+        )
     signature = inputs(files)
     if st and current:
         verify_slot(st, current)
@@ -1561,6 +1632,10 @@ def action(mode):
                 "Menu or UKI changed during build. Retry when idle.",
             )
             if mode == "test":
+                require(
+                    shutil.disk_usage(BOOT).free > image.stat().st_size + 256 * 1024**2,
+                    "Insufficient boot partition capacity",
+                )
                 print("PASS install rehearsal. No boot files or update hooks installed.")
                 return
             if not st:

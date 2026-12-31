@@ -22,7 +22,7 @@ if [ "$1" = scan ]; then
 fi
 account=$(/usr/bin/timeout -k 2 60 /usr/bin/keyboot-bridge pin "$node" "${1#pin-}") || {
     code=$?
-    case "$code" in 46|47|48) exit "$code" ;; esac
+    case "$code" in 14|46|47|48) exit "$code" ;; esac
     [ ! -d "$run/keyboot-try-3" ] || exit 46
     exit 23
 }

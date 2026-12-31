@@ -145,5 +145,49 @@ class Portable(unittest.TestCase):
                     kb["discover"](menu.replace("test-kernel", "../other"), boot)
 
 
+class Partition(unittest.TestCase):
+    dev = Path("/dev/mockroot2")
+    guid = "bbbbbbbb-1111-2222-3333-444444444444"
+
+    def parse(self, selector, link=True, extra="", mapper="root"):
+        args = f"cryptdevice={selector}:{mapper}:allow-discards,no-read-workqueue root=/dev/mapper/root rd.luks.name={volume}=root {extra}".encode()
+        with patch.dict(kb["options"].__globals__, read=lambda *a: self.guid), patch.object(
+            Path, "is_block_device", return_value=True
+        ), patch("os.path.samefile", return_value=link):
+            return kb["options"](args, "root", volume, self.dev)
+
+    def test_valid(self):
+        for v in [
+            "PARTUUID=" + self.guid,
+            "/dev/disk/by-partuuid/" + self.guid,
+            "UUID=" + volume,
+            "/dev/disk/by-uuid/" + volume,
+            str(self.dev),
+        ]:
+            self.assertEqual(
+                self.parse(v), "CRYPT_ACTIVATE_ALLOW_DISCARDS|CRYPT_ACTIVATE_NO_READ_WORKQUEUE"
+            )
+
+    def test_invalid(self):
+        for v in [
+            "PARTUUID=" + volume,
+            "UUID=" + self.guid,
+            "PARTUUID=",
+            "/dev/mockroot1",
+            "PARTUUID=../mockroot2",
+            "PARTUUID=" + self.guid + "/PARTNROFF=1",
+        ]:
+            with self.assertRaises(ValueError):
+                self.parse(v)
+        for kwargs in [
+            dict(link=False),
+            dict(extra="root=other"),
+            dict(extra="cryptdevice=other:root"),
+            dict(mapper="other"),
+        ]:
+            with self.assertRaises(ValueError):
+                self.parse("PARTUUID=" + self.guid, **kwargs)
+
+
 if __name__ == "__main__":
     unittest.main()
