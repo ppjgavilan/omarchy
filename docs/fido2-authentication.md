@@ -2,6 +2,78 @@
 
 This optional preview is for review and testing on a disposable Omarchy system. The source does not install itself, create users, change privileges, enroll keys or modify a LUKS header. Keep an independent recovery medium, a tested disk passphrase and an encrypted offline header backup. Verify console access before changing login settings.
 
+## Architecture
+
+[Start with the shared-laptop example](../extensions/README.md#why-this-exists) for the user experience. The design has two stages. KeyBoot runs before the encrypted root filesystem is available. After Linux mounts it, the login service checks whether the successful unlock can authorize one local session.
+
+```mermaid
+flowchart TD
+  subgraph early["Early boot · initramfs"]
+    M["Limine loads the KeyBoot image"] --> Q["Graphical prompt shows the mapped account"]
+    Q --> C["FIDO2 bridge checks the key and unlocks LUKS2"]
+    C -->|Successful key unlock| T["One-time record in /run"]
+    Q -->|F2| R["Unlock with the recovery passphrase"]
+  end
+  subgraph linux["After the encrypted root is mounted"]
+    T --> G["Temporary greeter requests the mapped account from greetd"]
+    G --> P{"PAM accepts the record?"}
+    P -->|Yes| S["Account and session checks"]
+    P -->|No| L["KeyLogin graphical sign-in"]
+    R -->|No record| L
+    L -->|Key or password accepted| S
+    S -->|Allowed| D["Omarchy desktop for that account"]
+  end
+```
+
+The arrows show successful disk unlocks. If the disk stays locked, Linux cannot reach the sign-in stage. A rejected login handoff leaves the disk open and requires a fresh sign-in. If the account or session checks deny access, the desktop does not start.
+
+### How the system knows whose key it is
+
+The administrator configures two independent kinds of registration. A person may use the same physical key for both.
+
+| Local input | What it controls | When it matters |
+|---|---|---|
+| LUKS2 token metadata and `/etc/keyboot.toml` | Maps an enrolled disk credential fingerprint to a local account and identifies the recovery slot | KeyBoot image build and disk unlock |
+| `/etc/keylogin.toml` | Lists allowed accounts and sets the PIN policy for interactive login | KeyLogin installation and the resulting login roster |
+| `/etc/fido2/fido2` | Associates each account with its PAM security key registrations | Interactive sign-in through KeyLogin |
+| Linux account database, groups and system policy | Determine the account identity, permissions and administrative access | Account checks and the running session |
+
+For example, Alice’s primary and spare keys can each have an enrollment mapped to Alice. Bob’s enrollment maps to Bob. The device model, USB port and order of insertion do not establish ownership. Verify each mapping when enrolling the key. A mistaken mapping can open the wrong account.
+
+The image builder records the approved routes before boot, when the local configuration is available. Each route links a credential fingerprint, token number, disk slot and username. The boot screen can therefore identify the intended account while the root filesystem is still encrypted. Account names and fingerprints in the image may be visible on the boot partition.
+
+### What crosses the boot boundary
+
+```mermaid
+sequenceDiagram
+  participant K as KeyBoot
+  participant H as One-time record
+  participant G as greetd and greeter
+  participant P as PAM helper
+  K->>H: Save boot ID, account, token number and timestamp
+  G->>P: Request login for the mapped account
+  P->>H: Consume the pending record before validation
+  P->>P: Check boot, age, user, enrollment and system state
+  alt Accepted within 30 seconds
+    P-->>G: Accept the boot authentication
+    G->>G: Complete account checks and start the allowed session
+  else Missing, expired or rejected
+    P-->>G: No authorization from boot
+    G->>G: Return to interactive KeyLogin
+  end
+```
+
+1. **Discovery is a hint.** The [boot interface](../extensions/keyboot/graphical.py) displays the account. Before reading the PIN, the [native bridge](../extensions/keyboot/bridge.c) checks the selected account and token number again. Even a swap to another enrollment for the same user requires a new scan.
+2. **Unlock creates the opportunity to sign in.** Only a successful FIDO2 activation of the expected slot can produce the pending record. The [boot hook](../extensions/keyboot/keyboot.py) places it in root-controlled runtime storage under `/run/keyboot-portable`. The record contains no PIN, password or disk key.
+3. **The login service checks the evidence.** The [handoff greeter](../extensions/keyboot/greeter.py) asks greetd for the mapped user. The [PAM helper](../extensions/keyboot/claim.py) consumes the record before checking it. It verifies the current boot, the local login request, the user ID, token ownership, root volume, enrollment metadata, image receipt and protected files. Validation must finish within 30 seconds of record creation.
+4. **The authorization ends after one attempt.** A rejected record cannot be replayed. A successful one cannot sign somebody in again after logout. Interactive KeyLogin uses its own PAM registrations and password path.
+
+### Recovery and maintenance by design
+
+- **Disk recovery** opens the volume using a separately verified passphrase. It creates no authorization for a Linux account. The original Omarchy entry remains available in Limine if the KeyBoot image cannot start.
+- **Image slots A and B** are alternate boot images. They are independent of LUKS keyslots, which hold disk unlock material. Refresh builds the alternate image before switching the menu selection. The previous image is retained, with no automatic rollback.
+- **Optional package integration** schedules a check after package transactions. Inspect the service log and verify the selected image on the next boot. A successful build alone cannot demonstrate that the next boot will work.
+
 ## Platform
 
 Use Python 3.11 or later, the Omarchy graphical splash sources in /usr/share/omarchy/default/splash, Quickshell, Hyprland, systemd, greetd with its standard omarchy-login service on VT1, PAM and pam-u2f. The scripts validate the expected launcher and PAM layout and stop on incompatible changes.
